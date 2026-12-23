@@ -14,6 +14,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import List
 
 from app.converter import (
+    EXCEL_EXTENSIONS,
     ConversionOptions,
     ConversionProgress,
     Converter,
@@ -23,7 +24,7 @@ from app.converter import (
 )
 
 try:
-    from tkinterdnd2 import DND_FILES, TkinterDnD
+    from tkinterdnd2 import DND_FILES
     DND_AVAILABLE = True
 except ImportError:
     DND_AVAILABLE = False
@@ -45,6 +46,14 @@ FONT_BOLD = ("Malgun Gothic", 9, "bold")
 FONT_TITLE = ("Malgun Gothic", 13, "bold")
 FONT_LOG = ("Consolas", 8)
 
+# 파일당 제한 시간(초)
+DEFAULT_TIMEOUT = 180
+MIN_TIMEOUT = 10
+MAX_TIMEOUT = 3600
+
+# 창을 닫을 때 Excel 정리를 기다리는 최대 시간(초)
+CLOSE_WAIT_SECONDS = 25
+
 
 class App:
     """메인 애플리케이션 클래스."""
@@ -57,9 +66,12 @@ class App:
         self._queue: queue.Queue = queue.Queue()
         self._start_time: float = 0.0
         self._last_results: list = []
+        self._converting = False
+        self._closing = False
 
         self._setup_root()
         self._build_ui()
+        self._fit_window()
         self._poll_queue()
 
     # ------------------------------------------------------------------
@@ -68,8 +80,6 @@ class App:
 
     def _setup_root(self):
         self.root.title("Excel → PDF 일괄 변환기")
-        self.root.geometry("820x680")
-        self.root.minsize(700, 580)
         self.root.configure(bg=CLR_BG)
         try:
             self.root.iconbitmap(default="")
@@ -104,6 +114,16 @@ class App:
         style.configure("TLabelframe", background=CLR_FRAME)
         style.configure("TLabelframe.Label", background=CLR_FRAME, foreground=CLR_TEXT, font=FONT_BOLD)
 
+    def _fit_window(self):
+        """글꼴/배율에 따라 달라지는 실제 필요 크기에 맞춰 창 크기를 정한다."""
+        self.root.update_idletasks()
+        max_w = self.root.winfo_screenwidth()
+        max_h = self.root.winfo_screenheight() - 80  # 작업 표시줄과 제목 표시줄
+        need_w = min(self.root.winfo_reqwidth(), max_w)
+        need_h = min(self.root.winfo_reqheight(), max_h)
+        self.root.minsize(need_w, need_h)
+        self.root.geometry(f"{min(max(need_w, 860), max_w)}x{min(max(need_h, 680), max_h)}")
+
     # ------------------------------------------------------------------
     # UI 구성
     # ------------------------------------------------------------------
@@ -113,6 +133,13 @@ class App:
         title_bar.pack(fill="x", padx=16, pady=(12, 4))
         ttk.Label(title_bar, text="Excel → PDF 일괄 변환기", style="Title.TLabel").pack(side="left")
 
+        # 화면이 작아도 시작/중지 버튼이 잘리지 않도록 아래쪽부터 배치한다
+        self._build_action_bar()
+        bottom = ttk.Frame(self.root)
+        bottom.pack(side="bottom", fill="x", padx=16, pady=(0, 12))
+        self._build_progress_panel(bottom)
+        self._build_log_panel(bottom)
+
         content = ttk.Frame(self.root)
         content.pack(fill="both", expand=True, padx=16, pady=4)
         content.columnconfigure(0, weight=3)
@@ -121,12 +148,6 @@ class App:
 
         self._build_file_panel(content)
         self._build_option_panel(content)
-
-        bottom = ttk.Frame(self.root)
-        bottom.pack(fill="both", expand=False, padx=16, pady=(0, 12))
-        self._build_progress_panel(bottom)
-        self._build_log_panel(bottom)
-        self._build_action_bar()
 
     # ── 파일 목록 패널 ──────────────────────────────────────────────
 
@@ -219,10 +240,10 @@ class App:
         frame.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=2)
         frame.columnconfigure(0, weight=1)
 
-        pad = {"padx": 12, "pady": 4, "sticky": "w"}
+        pad = {"padx": 12, "sticky": "w"}
 
         # 시트 범위
-        ttk.Label(frame, text="시트 범위", style="Card.TLabel", font=FONT_BOLD).grid(row=0, column=0, **pad, pady=(12, 2))
+        ttk.Label(frame, text="시트 범위", style="Card.TLabel", font=FONT_BOLD).grid(row=0, column=0, **pad, pady=(6, 2))
         self._sheet_scope = tk.StringVar(value=SheetScope.ALL.value)
         ttk.Radiobutton(
             frame, text="모든 시트 변환", variable=self._sheet_scope,
@@ -233,13 +254,13 @@ class App:
             value=SheetScope.ACTIVE.value, style="TRadiobutton",
         ).grid(row=2, column=0, **pad, pady=1)
 
-        ttk.Separator(frame, orient="horizontal").grid(row=3, column=0, sticky="ew", padx=8, pady=8)
+        ttk.Separator(frame, orient="horizontal").grid(row=3, column=0, sticky="ew", padx=8, pady=5)
 
         # 인쇄 옵션
         ttk.Label(frame, text="인쇄 옵션", style="Card.TLabel", font=FONT_BOLD).grid(row=4, column=0, **pad, pady=(0, 2))
         self._fit_to_page = tk.BooleanVar(value=True)
         ttk.Checkbutton(
-            frame, text="열 너비를 한 페이지에\n맞추기 (FitToPage)",
+            frame, text="열 너비를 한 페이지에 맞추기",
             variable=self._fit_to_page, style="TCheckbutton",
         ).grid(row=5, column=0, **pad, pady=1)
 
@@ -249,7 +270,7 @@ class App:
             variable=self._skip_hidden, style="TCheckbutton",
         ).grid(row=6, column=0, **pad, pady=1)
 
-        ttk.Separator(frame, orient="horizontal").grid(row=7, column=0, sticky="ew", padx=8, pady=8)
+        ttk.Separator(frame, orient="horizontal").grid(row=7, column=0, sticky="ew", padx=8, pady=5)
 
         # PDF 저장 위치
         ttk.Label(frame, text="PDF 저장 위치", style="Card.TLabel", font=FONT_BOLD).grid(row=8, column=0, **pad, pady=(0, 2))
@@ -270,7 +291,7 @@ class App:
         self._out_btn = ttk.Button(out_row, text="…", width=3, command=self._browse_output, state="disabled")
         self._out_btn.grid(row=0, column=1)
 
-        ttk.Separator(frame, orient="horizontal").grid(row=11, column=0, sticky="ew", padx=8, pady=8)
+        ttk.Separator(frame, orient="horizontal").grid(row=11, column=0, sticky="ew", padx=8, pady=5)
 
         # 기존 PDF 처리
         ttk.Label(frame, text="기존 PDF 처리", style="Card.TLabel", font=FONT_BOLD).grid(row=12, column=0, **pad, pady=(0, 2))
@@ -288,7 +309,19 @@ class App:
             value=OverwritePolicy.RENAME.value, style="TRadiobutton",
         ).grid(row=15, column=0, **pad, pady=1)
 
-        frame.rowconfigure(16, weight=1)
+        ttk.Separator(frame, orient="horizontal").grid(row=16, column=0, sticky="ew", padx=8, pady=5)
+
+        # 응답 없는 파일 처리
+        timeout_row = ttk.Frame(frame, style="Card.TFrame")
+        timeout_row.grid(row=17, column=0, **pad, pady=(0, 6))
+        ttk.Label(timeout_row, text="파일당 제한 시간(초)", style="Card.TLabel").pack(side="left")
+        self._timeout_var = tk.StringVar(value=str(DEFAULT_TIMEOUT))
+        ttk.Spinbox(
+            timeout_row, textvariable=self._timeout_var,
+            from_=MIN_TIMEOUT, to=MAX_TIMEOUT, increment=30, width=6, font=FONT_BODY,
+        ).pack(side="left", padx=(6, 0))
+
+        frame.rowconfigure(18, weight=1)
 
     # ── 진행 상태 패널 ───────────────────────────────────────────────
 
@@ -314,13 +347,13 @@ class App:
         log_frame.pack(fill="both", expand=True)
 
         inner = ttk.Frame(log_frame)
-        inner.pack(fill="both", expand=True, padx=4, pady=4)
+        inner.pack(side="left", fill="both", expand=True, padx=4, pady=4)
         inner.rowconfigure(0, weight=1)
         inner.columnconfigure(0, weight=1)
 
         self._log = tk.Text(
             inner,
-            height=7,
+            height=5,
             state="disabled",
             font=FONT_LOG,
             bg="#1E1E1E",
@@ -342,16 +375,16 @@ class App:
         sb_x.grid(row=1, column=0, sticky="ew")
         self._log.configure(yscrollcommand=sb_y.set, xscrollcommand=sb_x.set)
 
-        log_btn_row = ttk.Frame(log_frame)
-        log_btn_row.pack(fill="x", padx=4, pady=(0, 4))
-        ttk.Button(log_btn_row, text="로그 저장…", command=self._save_log).pack(side="right", padx=(4, 0))
-        ttk.Button(log_btn_row, text="로그 지우기", command=self._clear_log).pack(side="right")
+        log_btns = ttk.Frame(log_frame, style="Card.TFrame")
+        log_btns.pack(side="right", fill="y", padx=(0, 4), pady=4)
+        ttk.Button(log_btns, text="로그 저장…", command=self._save_log).pack(fill="x")
+        ttk.Button(log_btns, text="로그 지우기", command=self._clear_log).pack(fill="x", pady=(4, 0))
 
     # ── 액션 버튼 바 ─────────────────────────────────────────────────
 
     def _build_action_bar(self):
         bar = ttk.Frame(self.root)
-        bar.pack(fill="x", padx=16, pady=(0, 12))
+        bar.pack(side="bottom", fill="x", padx=16, pady=(0, 12))
 
         self._start_btn = ttk.Button(
             bar, text="▶  변환 시작", style="Accent.TButton", command=self._start_conversion
@@ -402,10 +435,24 @@ class App:
         )
         if not paths:
             return
-        new = [p for p in paths if p not in self._files]
-        self._files.extend(new)
+        added = self._append_files(paths)
+        self._log_info(f"{added}개 파일 추가됨.")
+
+    def _append_files(self, paths) -> int:
+        """중복과 엑셀이 아닌 파일을 제외하고 목록에 추가한 뒤 추가된 개수를 돌려준다."""
+        # Windows 에서는 C:/a.xlsx 와 c:\A.xlsx 가 같은 파일이므로 정규화해서 비교한다
+        known = {os.path.normcase(f) for f in self._files}
+        added = 0
+        for p in paths:
+            p = os.path.abspath(p)
+            if Path(p).suffix.lower() not in EXCEL_EXTENSIONS:
+                continue
+            if os.path.normcase(p) not in known:
+                known.add(os.path.normcase(p))
+                self._files.append(p)
+                added += 1
         self._refresh_listbox()
-        self._log_info(f"{len(new)}개 파일 추가됨.")
+        return added
 
     def _remove_selected(self):
         selected = list(self._listbox.curselection())
@@ -420,23 +467,17 @@ class App:
         self._refresh_listbox()
 
     def _on_drop(self, event):
-        raw = event.data
-        paths = self.root.tk.splitlist(raw)
-        added = 0
-        for p in paths:
-            p = p.strip()
+        if self._converting:
+            self._log_warn("변환 중에는 파일을 추가할 수 없습니다.")
+            return
+        found = []
+        for p in self.root.tk.splitlist(event.data):
             if os.path.isdir(p):
-                files = collect_excel_files(p, recursive=self._recursive_var.get())
-                new = [f for f in files if f not in self._files]
-                self._files.extend(new)
-                added += len(new)
-            elif os.path.isfile(p) and p not in self._files:
-                if Path(p).suffix.lower() in {".xls", ".xlsx", ".xlsm", ".xlsb"}:
-                    self._files.append(p)
-                    added += 1
-        self._refresh_listbox()
-        if added:
-            self._log_info(f"드래그 앤 드롭: {added}개 파일 추가됨.")
+                found.extend(collect_excel_files(p, recursive=self._recursive_var.get()))
+            else:
+                found.append(p)
+        added = self._append_files(found)
+        self._log_info(f"드래그 앤 드롭: {added}개 파일 추가됨.")
 
     def _browse_output(self):
         folder = filedialog.askdirectory(title="PDF 저장 폴더 선택")
@@ -450,17 +491,13 @@ class App:
         self._out_btn.configure(state=state)
 
     def _open_output_folder(self):
-        """완료된 PDF 가 저장된 폴더를 탐색기로 연다."""
-        if self._save_same.get():
-            # 파일마다 폴더가 다를 수 있으므로 첫 번째 성공 파일 기준
-            for r in (self._last_results or []):
-                if r.success:
-                    folder = str(Path(r.path).parent)
-                    break
-            else:
-                folder = self._folder_var.get() or os.getcwd()
-        else:
-            folder = self._out_var.get() or os.getcwd()
+        """PDF 가 저장된 폴더를 탐색기로 연다 (여러 곳이면 첫 번째 PDF 기준)."""
+        folder = next(
+            (str(Path(r.output_path).parent) for r in self._last_results if r.output_path),
+            None,
+        )
+        if folder is None:
+            return
         try:
             os.startfile(folder)
         except Exception as e:
@@ -479,14 +516,25 @@ class App:
             messagebox.showwarning("저장 폴더 없음", "PDF 를 저장할 폴더를 선택해 주세요.")
             return
 
+        try:
+            timeout = int(self._timeout_var.get())
+        except ValueError:
+            timeout = 0
+        if not MIN_TIMEOUT <= timeout <= MAX_TIMEOUT:
+            messagebox.showwarning(
+                "제한 시간 오류",
+                f"파일당 제한 시간은 {MIN_TIMEOUT}~{MAX_TIMEOUT} 사이의 숫자로 입력해 주세요.",
+            )
+            return
+
         options = ConversionOptions(
             sheet_scope=SheetScope(self._sheet_scope.get()),
             fit_to_page=self._fit_to_page.get(),
-            include_subfolders=self._recursive_var.get(),
             output_same_folder=self._save_same.get(),
             output_folder=self._out_var.get(),
             skip_hidden_sheets=self._skip_hidden.get(),
             overwrite_policy=OverwritePolicy(self._overwrite_policy.get()),
+            timeout_seconds=timeout,
         )
 
         self._converter = Converter(
@@ -494,10 +542,13 @@ class App:
             options=options,
             on_progress=self._on_progress,
             on_finished=self._on_finished,
+            on_file_start=self._on_file_start,
         )
 
         self._set_converting(True)
         self._progress_var.set(0)
+        self._percent_label.configure(text="0%")
+        self._status_label.configure(text="Excel 시작 중…")
         self._summary_label.configure(text="")
         self._open_folder_btn.configure(state="disabled")
         self._last_results = []
@@ -510,11 +561,12 @@ class App:
     def _stop_conversion(self):
         if self._converter:
             self._converter.stop()
-            self._log_warn("사용자에 의해 변환이 중지되었습니다.")
+            self._log_warn("중지 요청됨 — 현재 파일까지만 처리합니다.")
         self._stop_btn.configure(state="disabled")
 
     def _set_converting(self, converting: bool):
         """변환 중에는 파일 목록 조작 UI 를 비활성화한다."""
+        self._converting = converting
         state = "disabled" if converting else "normal"
         for widget in (
             self._start_btn,
@@ -531,8 +583,12 @@ class App:
     # 워커 → UI 큐
     # ------------------------------------------------------------------
 
+    # Converter 가 스냅샷 복사본을 전달하므로 그대로 큐에 넣어도 된다
+
+    def _on_file_start(self, progress: ConversionProgress):
+        self._queue.put(("file_start", progress))
+
     def _on_progress(self, progress: ConversionProgress):
-        # Converter 가 이미 copy.copy 한 스냅샷을 전달한다
         self._queue.put(("progress", progress))
 
     def _on_finished(self, progress: ConversionProgress):
@@ -542,7 +598,9 @@ class App:
         try:
             while True:
                 event, data = self._queue.get_nowait()
-                if event == "progress":
+                if event == "file_start":
+                    self._handle_file_start(data)
+                elif event == "progress":
                     self._handle_progress(data)
                 elif event == "finished":
                     self._handle_finished(data)
@@ -550,58 +608,77 @@ class App:
             pass
         self.root.after(100, self._poll_queue)
 
+    def _handle_file_start(self, progress: ConversionProgress):
+        name = os.path.basename(progress.current_file)
+        self._status_label.configure(
+            text=f"변환 중 ({progress.done + 1}/{progress.total}): {name}"
+        )
+
     def _handle_progress(self, progress: ConversionProgress):
         self._progress_var.set(progress.percent)
         self._percent_label.configure(text=f"{progress.percent:.0f}%")
-        self._status_label.configure(text=f"변환 중: {os.path.basename(progress.current_file)}")
 
-        if progress.results:
-            last = progress.results[-1]
-            name = os.path.basename(last.path)
-            if last.skipped:
-                self._log_skip(f"[건너뜀] {name}  — {last.message}")
-            elif last.success:
-                self._log_ok(f"[완료] {name}  ({last.duration:.1f}s)")
-            else:
-                self._log_fail(f"[실패] {name}  → {last.message}")
+        last = progress.results[-1]
+        name = os.path.basename(last.path)
+        if last.skipped:
+            self._log_skip(f"[건너뜀] {name}  — {last.message}")
+        elif last.success:
+            pdf_name = os.path.basename(last.output_path)
+            note = f"  — {last.message}" if last.message else ""
+            self._log_ok(f"[완료] {name} → {pdf_name}  ({last.duration:.1f}s){note}")
+        else:
+            self._log_fail(f"[실패] {name}  → {last.message}")
 
     def _handle_finished(self, progress: ConversionProgress):
         self._last_results = progress.results
         self._set_converting(False)
         self._progress_var.set(progress.percent)
         self._percent_label.configure(text=f"{progress.percent:.0f}%")
-        self._open_folder_btn.configure(state="normal")
+        if any(r.output_path for r in progress.results):
+            self._open_folder_btn.configure(state="normal")
 
         elapsed = time.monotonic() - self._start_time
         ok = sum(1 for r in progress.results if r.success and not r.skipped)
         skipped = sum(1 for r in progress.results if r.skipped)
         fail = sum(1 for r in progress.results if not r.success)
+        remaining = progress.total - progress.done
 
         parts = [f"성공 {ok}개"]
         if skipped:
             parts.append(f"건너뜀 {skipped}개")
         if fail:
             parts.append(f"실패 {fail}개")
-        summary = "완료: " + " / ".join(parts) + f"  ({elapsed:.1f}s)"
+        if remaining:
+            parts.append(f"미처리 {remaining}개")
+        counts = " / ".join(parts)
 
-        self._status_label.configure(text=summary)
+        if progress.error:
+            title = "변환 오류"
+        elif progress.stopped:
+            title = "변환 중지됨"
+        elif fail:
+            title = "변환 완료 (일부 실패)"
+        else:
+            title = "변환 완료"
+
+        summary = f"{title}: {counts}  ({elapsed:.1f}s)"
+        self._status_label.configure(text=title)
         self._summary_label.configure(text=summary)
+        if progress.error:
+            self._log_fail(f"[오류] {progress.error}")
         self._log_info(f"─── {summary} ───")
 
-        if fail > 0:
-            messagebox.showwarning(
-                "변환 완료 (일부 실패)",
-                f"총 {progress.total}개 파일 중\n"
-                f"성공: {ok}개 / 건너뜀: {skipped}개 / 실패: {fail}개\n\n"
-                "실패 파일 목록은 로그를 확인하세요.",
+        if self._closing:
+            return
+        body = f"{counts}\n총 소요 시간: {elapsed:.1f}초"
+        if progress.error:
+            messagebox.showerror(
+                title, f"Excel 작업 중 오류가 발생했습니다.\n{progress.error}\n\n{body}"
             )
+        elif fail:
+            messagebox.showwarning(title, f"{body}\n\n실패 사유는 로그를 확인하세요.")
         else:
-            messagebox.showinfo(
-                "변환 완료",
-                f"변환이 완료되었습니다.\n성공: {ok}개"
-                + (f" / 건너뜀: {skipped}개" if skipped else "")
-                + f"\n총 소요 시간: {elapsed:.1f}초",
-            )
+            messagebox.showinfo(title, body)
 
     # ------------------------------------------------------------------
     # 로그 유틸
@@ -670,9 +747,22 @@ class App:
     # ------------------------------------------------------------------
 
     def _on_close(self):
+        if self._closing:
+            return
         if self._worker_thread and self._worker_thread.is_alive():
             if not messagebox.askyesno("종료 확인", "변환이 진행 중입니다.\n정말 종료하시겠습니까?"):
                 return
-            if self._converter:
-                self._converter.stop()
-        self.root.destroy()
+            # Excel 이 정리되기 전에 프로그램이 끝나면 EXCEL.EXE 가 남는다
+            self._closing = True
+            self._stop_btn.configure(state="disabled")
+            self._status_label.configure(text="Excel 종료 중…")
+            self._converter.abort()
+            self._close_when_idle(time.monotonic() + CLOSE_WAIT_SECONDS)
+        else:
+            self.root.destroy()
+
+    def _close_when_idle(self, deadline: float):
+        if self._worker_thread.is_alive() and time.monotonic() < deadline:
+            self.root.after(100, self._close_when_idle, deadline)
+        else:
+            self.root.destroy()
